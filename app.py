@@ -1,5 +1,5 @@
 #import modules
-import csv, gc, glob, html as html_lib, json, math, os, re, time, unicodedata
+import copy, csv, gc, glob, html as html_lib, json, math, os, re, time, unicodedata
 import urllib.error, urllib.parse, urllib.request
 from collections import defaultdict
 from threading import Lock
@@ -278,6 +278,17 @@ EMBEDDING_CACHE = {}
 ANCESTOR_TO_ENTRIES = defaultdict(set)
 GLOBAL_ANCESTORS_BY_NORM = defaultdict(list)
 ALL_ANCESTOR_RECORDS = []
+
+ANCESTOR_RECORDS_BY_KEY = defaultdict(list)
+ANCESTOR_KEYS_BY_ROOT = defaultdict(set)
+ANCESTOR_KEYS_BY_GLOSS = defaultdict(set)
+
+ANALYSIS_CACHE_VERSION = 2
+ANALYSIS_CACHE_LOCK = Lock()
+
+@st.cache_resource(show_spinner=False)
+def _analysis_result_cache():
+	return {}
 FREQUENCY_STATUS = {
 	"ready": word_frequency is not None,
 	"message": (
@@ -1340,17 +1351,41 @@ def clone_ancestor_record(rec):
 		"gloss_tokens": set(rec.get("gloss_tokens", set())),
 	}
 
+def _candidate_ancestor_keys_for_seed(seed_rec: dict):
+	"""Return only ancestor keys that could satisfy same_or_equivalent_ancestor().
+
+	That predicate can succeed either through an identical canonical root, or
+	through a fuzzy root match that also requires overlapping gloss tokens.
+	Indexing those two signals avoids global scans without weakening the final
+	matching rule.
+	"""
+	keys = set()
+	root = canonicalize_root(seed_rec.get("word", ""))
+	if root:
+		keys.update(ANCESTOR_KEYS_BY_ROOT.get(root, set()))
+	for gloss in set(seed_rec.get("gloss_tokens", set())):
+		keys.update(ANCESTOR_KEYS_BY_GLOSS.get(gloss, set()))
+
+	seed_lang = (seed_rec.get("lang_label") or "").strip()
+	if seed_lang:
+		keys = {
+			key for key in keys
+			if key[1] not in EXCLUDED_COGSYN_ANCESTOR_LABELS
+			and are_langs_compatible(seed_lang, key[1])
+		}
+	return keys
+
 def enrich_seed_ancestors(seed_records):
 	enriched = {}
 	for rec in seed_records:
 		key = (rec.get("norm_word"), rec.get("lang_label"))
 		enriched[key] = clone_ancestor_record(rec)
+
 	for seed in seed_records:
-		if not seed.get("gloss_tokens"):
-			continue
-		for cand in ALL_ANCESTOR_RECORDS:
-			if same_or_equivalent_ancestor(seed, cand):
-				key = (cand.get("norm_word"), cand.get("lang_label"))
+		for key in _candidate_ancestor_keys_for_seed(seed):
+			for cand in ANCESTOR_RECORDS_BY_KEY.get(key, ()):
+				if not same_or_equivalent_ancestor(seed, cand):
+					continue
 				if key not in enriched:
 					enriched[key] = clone_ancestor_record(cand)
 				enriched[key]["gloss_tokens"].update(seed.get("gloss_tokens", set()))
@@ -1368,7 +1403,13 @@ def get_matching_ancestor_words(seed_rec: dict, entry: dict):
 
 def collect_cogsyn_candidate_entries_for_seed(seed_rec: dict, target_key, translated_word, depth=1):
 	results = defaultdict(set)
-	for entry_key in WORDS_BY_LANGUAGE["English"]:
+	candidate_entry_keys = set()
+	for anc_key in _candidate_ancestor_keys_for_seed(seed_rec):
+		candidate_entry_keys.update(ANCESTOR_TO_ENTRIES.get(anc_key, set()))
+
+	candidate_entry_keys.intersection_update(WORDS_BY_LANGUAGE.get("English", set()))
+
+	for entry_key in candidate_entry_keys:
 		entry = WORD_TO_ENTRY[entry_key]
 		matched_words = get_matching_ancestor_words(seed_rec, entry)
 		if matched_words:
@@ -1600,6 +1641,17 @@ def analyze_word(target_word: str, l2_lang: str, progress_callback=None, direct_
 	frequency_slider_max, frequency_slider_step = get_frequency_slider_params(all_cogsyn_candidates)
 	overall_end = time.time()
 
+	if DEBUG_TIMING:
+		debug_print(
+			f"[timing] {target_word!r}: "
+			f"translation={t1 - t0:.2f}s, "
+			f"seed_prep={t2 - t1:.2f}s, "
+			f"candidate_search={t3 - t2:.2f}s, "
+			f"scoring={t4 - t3:.2f}s, "
+			f"finalize={overall_end - t4:.2f}s, "
+			f"total={overall_end - overall_start:.2f}s",
+		)
+
 	update_progress(1.00, "Finished")
 
 	return {
@@ -1628,6 +1680,9 @@ def build_indices(data_file: str):
 	ANCESTOR_TO_ENTRIES.clear()
 	GLOBAL_ANCESTORS_BY_NORM.clear()
 	ALL_ANCESTOR_RECORDS.clear()
+	ANCESTOR_RECORDS_BY_KEY.clear()
+	ANCESTOR_KEYS_BY_ROOT.clear()
+	ANCESTOR_KEYS_BY_GLOSS.clear()
 
 	with open(data_file, "r", encoding="utf-8") as f:
 		for line in f:
@@ -1665,12 +1720,35 @@ def build_indices(data_file: str):
 
 	apply_see_redirects()
 
+	variant_signatures = defaultdict(set)
 	for entry_key, entry in WORD_TO_ENTRY.items():
 		for rec in entry["ancestors"]:
 			anc_key = (rec["norm_word"], rec["lang_label"])
 			ANCESTOR_TO_ENTRIES[anc_key].add(entry_key)
+			sig = (rec.get("word", ""), tuple(sorted(rec.get("gloss_tokens", set()))))
+			if sig not in variant_signatures[anc_key]:
+				variant_signatures[anc_key].add(sig)
+				ANCESTOR_RECORDS_BY_KEY[anc_key].append(clone_ancestor_record(rec))
+
+	for anc_key, variants in ANCESTOR_RECORDS_BY_KEY.items():
+		for rec in variants:
 			GLOBAL_ANCESTORS_BY_NORM[rec["norm_word"]].append(rec)
-			ALL_ANCESTOR_RECORDS.append(rec)	
+			ALL_ANCESTOR_RECORDS.append(rec)
+			root = canonicalize_root(rec.get("word", ""))
+			if root:
+				ANCESTOR_KEYS_BY_ROOT[root].add(anc_key)
+			for gloss in set(rec.get("gloss_tokens", set())):
+				ANCESTOR_KEYS_BY_GLOSS[gloss].add(anc_key)
+
+	if DEBUG_COUNTS:
+		debug_print(
+			"index sizes:",
+			"entries=", len(WORD_TO_ENTRY),
+			"ancestor_keys=", len(ANCESTOR_RECORDS_BY_KEY),
+			"ancestor_variants=", len(ALL_ANCESTOR_RECORDS),
+			"root_buckets=", len(ANCESTOR_KEYS_BY_ROOT),
+			"gloss_buckets=", len(ANCESTOR_KEYS_BY_GLOSS),
+		)
 
 #make sure everything is ready before analysis
 def ensure_resources_loaded():
@@ -1706,9 +1784,9 @@ def build_progress_callback(word_index: int, total_words: int, current_word: str
 			error=None,
 		)
 	return callback
-# ----------------------------
-# Streamlit application layer
-# ----------------------------
+#----------------------------
+#Streamlit portion
+#----------------------------
 
 @st.cache_resource(show_spinner=False)
 def load_index_bundle(data_file: str, data_mtime_ns: int):
@@ -1721,6 +1799,9 @@ def load_index_bundle(data_file: str, data_mtime_ns: int):
         "ANCESTOR_TO_ENTRIES": ANCESTOR_TO_ENTRIES,
         "GLOBAL_ANCESTORS_BY_NORM": GLOBAL_ANCESTORS_BY_NORM,
         "ALL_ANCESTOR_RECORDS": ALL_ANCESTOR_RECORDS,
+        "ANCESTOR_RECORDS_BY_KEY": ANCESTOR_RECORDS_BY_KEY,
+        "ANCESTOR_KEYS_BY_ROOT": ANCESTOR_KEYS_BY_ROOT,
+        "ANCESTOR_KEYS_BY_GLOSS": ANCESTOR_KEYS_BY_GLOSS,
     }
 
 
@@ -1728,12 +1809,16 @@ def attach_index_bundle(bundle):
     """Reconnect cached index objects to the globals used by the analysis functions."""
     global WORD_TO_ENTRY, WORDS_BY_LANGUAGE, EMBEDDING_CACHE
     global ANCESTOR_TO_ENTRIES, GLOBAL_ANCESTORS_BY_NORM, ALL_ANCESTOR_RECORDS
+    global ANCESTOR_RECORDS_BY_KEY, ANCESTOR_KEYS_BY_ROOT, ANCESTOR_KEYS_BY_GLOSS
     WORD_TO_ENTRY = bundle["WORD_TO_ENTRY"]
     WORDS_BY_LANGUAGE = bundle["WORDS_BY_LANGUAGE"]
     EMBEDDING_CACHE = bundle["EMBEDDING_CACHE"]
     ANCESTOR_TO_ENTRIES = bundle["ANCESTOR_TO_ENTRIES"]
     GLOBAL_ANCESTORS_BY_NORM = bundle["GLOBAL_ANCESTORS_BY_NORM"]
     ALL_ANCESTOR_RECORDS = bundle["ALL_ANCESTOR_RECORDS"]
+    ANCESTOR_RECORDS_BY_KEY = bundle["ANCESTOR_RECORDS_BY_KEY"]
+    ANCESTOR_KEYS_BY_ROOT = bundle["ANCESTOR_KEYS_BY_ROOT"]
+    ANCESTOR_KEYS_BY_GLOSS = bundle["ANCESTOR_KEYS_BY_GLOSS"]
 
 
 def decode_uploaded_words(uploaded_file):
@@ -2081,21 +2166,52 @@ def run_analysis(rows, l2_selected, frequency_threshold):
         translated = supplied_translation or translated_by_position[idx]
         prepared_rows.append((word, translated))
 
+    data_version = Path(DEFAULT_DATA_FILE).stat().st_mtime_ns
+    result_cache = _analysis_result_cache()
+
     for idx, (word, translated_word) in enumerate(prepared_rows, start=1):
-        def callback(stage_fraction, detail, *, _idx=idx, _word=word):
+        display_word = f"{word} ({idx}/{total_words})"
+
+        def callback(stage_fraction, detail, *, _idx=idx, _display_word=display_word):
             clamped = max(0.0, min(1.0, float(stage_fraction)))
             overall = ((_idx - 1) + clamped) / total_words
             progress_placeholder.markdown(
-                progress_box_html(_word, detail, int(round(overall * 100))),
+                progress_box_html(_display_word, detail, int(round(overall * 100))),
                 unsafe_allow_html=True,
             )
 
-        result = analyze_word(
-            word,
+        cache_key = (
+            ANALYSIS_CACHE_VERSION,
+            data_version,
+            normalize(word),
             l2_selected,
-            progress_callback=callback,
-            direct_translation=translated_word,
+            normalize(translated_word),
         )
+        with ANALYSIS_CACHE_LOCK:
+            cached_result = result_cache.get(cache_key)
+
+        if cached_result is not None:
+            progress_placeholder.markdown(
+                progress_box_html(
+                    display_word,
+                    "Using completed result from this server session",
+                    int(round(idx / total_words * 100)),
+                ),
+                unsafe_allow_html=True,
+            )
+            result = copy.deepcopy(cached_result)
+        else:
+            word_start = time.time()
+            result = analyze_word(
+                word,
+                l2_selected,
+                progress_callback=callback,
+                direct_translation=translated_word,
+            )
+            result["analysis_seconds"] = round(time.time() - word_start, 3)
+            with ANALYSIS_CACHE_LOCK:
+                result_cache[cache_key] = copy.deepcopy(result)
+
         result["initial_frequency_threshold"] = min(
             frequency_threshold, result.get("frequency_slider_max", 1.0)
         )
